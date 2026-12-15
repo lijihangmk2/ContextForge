@@ -32,6 +32,14 @@ class TestResolveMemoryBinding:
 
 
 class TestLoadMemoryPreload:
+    def test_autoload_disabled_skips_search(self, tmp_path: Path):
+        project = ProjectConfig(mempalace=MempalaceSection(enabled=True, autoload=False))
+        binding = resolve_memory_binding(tmp_path, "dev", project)
+        assert binding is not None
+        with patch("ctxforge.core.memory.subprocess.run") as search:
+            assert load_memory_preload(binding).status == "disabled"
+        search.assert_not_called()
+
     def test_returns_unavailable_when_cli_missing(self, tmp_path: Path):
         project = ProjectConfig(
             project=ProjectSection(name="test"),

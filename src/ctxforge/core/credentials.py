@@ -124,23 +124,9 @@ class CredentialsManager:
         if already_exists and not overwrite:
             raise CredentialError(f"Credential '{name}' already exists for {cli_name}.")
 
-        snapshot_dir = self._snapshot_dir(cli_name, name)
-        if snapshot_dir.exists():
-            shutil.rmtree(snapshot_dir)
-        snapshot_dir.mkdir(parents=True, exist_ok=True)
-
-        stored_files: list[str] = []
-        for rel in spec.tracked_files:
-            live_path = self._live_path(rel)
-            if not live_path.exists():
-                continue
-            target = snapshot_dir / rel
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(live_path, target)
-            stored_files.append(rel)
-
         now = _utc_now()
         existing = cli_entries.get(name, {})
+        stored_files = self._store_live_files(cli_name, name)
         cli_entries[name] = {
             "created_at": existing.get("created_at", now),
             "updated_at": now,
@@ -157,6 +143,15 @@ class CredentialsManager:
         cli_entries = self._cli_entries(manifest, cli_name)
         if name not in cli_entries:
             raise CredentialError(f"Credential '{name}' not found for {cli_name}.")
+
+        current_selected = manifest.setdefault("active", {}).get(cli_name)
+        if (
+            isinstance(current_selected, str)
+            and current_selected in cli_entries
+            and current_selected != name
+            and self._live_matches_snapshot_identity(cli_name, current_selected)
+        ):
+            self._refresh_snapshot_from_live(cli_name, current_selected, manifest)
 
         spec = self._get_spec(cli_name)
         snapshot_dir = self._snapshot_dir(cli_name, name)
@@ -352,6 +347,50 @@ class CredentialsManager:
             for rel in spec.tracked_files
         }
 
+    def _store_live_files(self, cli_name: str, name: str) -> list[str]:
+        spec = self._get_spec(cli_name)
+        snapshot_dir = self._snapshot_dir(cli_name, name)
+        if snapshot_dir.exists():
+            shutil.rmtree(snapshot_dir)
+        snapshot_dir.mkdir(parents=True, exist_ok=True)
+
+        stored_files: list[str] = []
+        for rel in spec.tracked_files:
+            live_path = self._live_path(rel)
+            if not live_path.exists():
+                continue
+            target = snapshot_dir / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(live_path, target)
+            stored_files.append(rel)
+        return stored_files
+
+    def _refresh_snapshot_from_live(
+        self,
+        cli_name: str,
+        name: str,
+        manifest: dict[str, Any],
+    ) -> None:
+        """Update one managed snapshot from current live files before switching away."""
+        cli_entries = self._cli_entries(manifest, cli_name)
+        existing = cli_entries.get(name)
+        if existing is None:
+            return
+
+        stored_files = self._store_live_files(cli_name, name)
+        cli_entries[name] = {
+            "created_at": existing.get("created_at", _utc_now()),
+            "updated_at": _utc_now(),
+            "files": stored_files,
+            "account_hint": self._extract_account_hint(cli_name),
+        }
+
+    def _live_matches_snapshot_identity(self, cli_name: str, name: str) -> bool:
+        """Return whether current live credentials belong to the same identity as one snapshot."""
+        live_identity = self._extract_identity(cli_name)
+        snapshot_identity = self._extract_snapshot_identity(cli_name, name)
+        return bool(live_identity and live_identity == snapshot_identity)
+
     def _hash_file(self, path: Path) -> str:
         if not path.exists():
             return "missing"
@@ -380,6 +419,19 @@ class CredentialsManager:
         if cli_name == "codex":
             return self._load_json_value(
                 self._live_path(".codex/auth.json"),
+                ("tokens", "account_id"),
+            )
+        return ""
+
+    def _extract_snapshot_identity(self, cli_name: str, name: str) -> str:
+        if cli_name == "claude":
+            return self._load_json_value(
+                self._snapshot_dir(cli_name, name) / ".claude.json",
+                ("oauthAccount", "emailAddress"),
+            )
+        if cli_name == "codex":
+            return self._load_json_value(
+                self._snapshot_dir(cli_name, name) / ".codex/auth.json",
                 ("tokens", "account_id"),
             )
         return ""

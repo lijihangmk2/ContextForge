@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field
 
 CURRENT_PROFILE_VERSION = 7
 CURRENT_PROJECT_VERSION = 2
+DEFAULT_TOKEN_BUDGET = 24000
 
 # ─── project.toml models ────────────────────────────────────────────────────
 
@@ -75,7 +76,7 @@ class InjectionSection(BaseModel):
 
 
 class BudgetSection(BaseModel):
-    max_tokens: int = 24000
+    max_tokens: int = DEFAULT_TOKEN_BUDGET
 
 
 class ProfileCliSection(BaseModel):
@@ -100,6 +101,7 @@ class EnhancersSection(BaseModel):
 
 class ToolsSection(BaseModel):
     disabled: list[str] = Field(default_factory=list)
+    enabled: list[str] | None = None  # Retain v4 selections until profile migration.
 
 
 class MemorySection(BaseModel):

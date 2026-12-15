@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -40,56 +41,27 @@ class ScanReport:
 
 
 def scan_project(root: Path, excludes: frozenset[str] | None = None) -> ScanReport:
-    """Scan a project directory and produce a structured report.
-
-    Only collects raw data: directory tree, languages, config files, entry points.
-    Deeper analysis (frameworks, architecture, conventions) is left to LLM in P2.
-    """
+    """Collect source paths and the first three directory levels in one pass."""
     if excludes is None:
         excludes = DEFAULT_EXCLUDES
 
-    report = ScanReport()
-    report.project_name = root.name
-
-    # Collect all files (respecting excludes)
-    all_files = _collect_files(root, excludes)
-
-    # Build directory tree (relative paths)
-    report.dir_tree = _build_dir_tree(root, excludes)
-
-    # Detect languages
-    report.languages = detect_languages(all_files)
-
-    # Find config files
-    report.config_files = _find_config_files(root)
-
-    return report
-
-
-def _collect_files(root: Path, excludes: frozenset[str]) -> list[Path]:
-    """Collect all files under root, skipping excluded directories."""
     files: list[Path] = []
-    for item in root.rglob("*"):
-        if any(part in excludes for part in item.parts):
-            continue
-        if item.is_file():
-            files.append(item)
-    return files
+    directories: list[Path] = []
+    for current, subdirs, filenames in os.walk(root):
+        # Prune before descent so even large dependency trees cost one lookup.
+        subdirs[:] = [name for name in subdirs if name not in excludes]
+        directory = Path(current)
+        relative = directory.relative_to(root)
+        if len(relative.parts) < 3:
+            directories.extend(relative / name for name in subdirs)
+        files.extend(directory / name for name in filenames if name not in excludes)
 
-
-def _build_dir_tree(root: Path, excludes: frozenset[str], max_depth: int = 3) -> list[str]:
-    """Build a list of directory paths relative to root, up to max_depth."""
-    dirs: list[str] = []
-    for item in sorted(root.rglob("*")):
-        if not item.is_dir():
-            continue
-        rel = item.relative_to(root)
-        if any(part in excludes for part in rel.parts):
-            continue
-        if len(rel.parts) > max_depth:
-            continue
-        dirs.append(str(rel))
-    return dirs
+    return ScanReport(
+        project_name=root.name,
+        dir_tree=[str(path) for path in sorted(directories)],
+        languages=detect_languages(files),
+        config_files=_find_config_files(root),
+    )
 
 
 def _find_config_files(root: Path) -> list[str]:

@@ -1,6 +1,7 @@
 """Tests for Claude settings sync."""
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
 from ctxforge.core.memory import MemoryBinding
@@ -66,3 +67,25 @@ def test_sync_claude_memory_hooks_removes_managed_hooks_when_disabled(tmp_path: 
         (tmp_path / ".claude" / "settings.local.json").read_text(encoding="utf-8")
     )
     assert "hooks" not in settings
+
+
+def test_sync_respects_precompact_setting(tmp_path: Path) -> None:
+    binding = _binding(tmp_path)
+    sync_claude_memory_hooks(tmp_path, binding)
+    sync_claude_memory_hooks(tmp_path, replace(binding, save_on_precompact=False))
+    settings = json.loads((tmp_path / ".claude" / "settings.local.json").read_text())
+    assert list(settings["hooks"]) == ["Stop"]
+    assert len(settings["hooks"]["Stop"]) == 1
+
+
+def test_sync_preserves_unreadable_or_unrelated_settings(tmp_path: Path) -> None:
+    path = tmp_path / ".claude" / "settings.local.json"
+    sync_claude_memory_hooks(tmp_path, None)
+    assert not path.exists()
+    path.parent.mkdir(exist_ok=True)
+    path.write_text('{"incomplete":')
+    sync_claude_memory_hooks(tmp_path, _binding(tmp_path))
+    assert path.read_text() == '{"incomplete":'
+    path.write_text('{"hooks":{"Stop":[]}}')
+    sync_claude_memory_hooks(tmp_path, None)
+    assert path.read_text() == '{"hooks":{"Stop":[]}}'

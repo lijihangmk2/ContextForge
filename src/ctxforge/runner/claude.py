@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -11,6 +10,7 @@ from pathlib import Path
 
 from ctxforge.exceptions import RunnerError
 from ctxforge.runner.base import RunResult
+from ctxforge.runner.preview import content_text, read_preview
 
 
 @dataclass(frozen=True)
@@ -118,7 +118,7 @@ class ClaudeRunner:
                     cwd=str(cwd.resolve()),
                     modified_at=modified_at,
                     path=path,
-                    preview=self._read_session_preview(path),
+                    preview=read_preview(path, self._extract_preview_text),
                 )
             )
 
@@ -132,54 +132,18 @@ class ClaudeRunner:
         return Path.home() / ".claude" / "projects" / encoded
 
     @staticmethod
-    def _read_session_preview(path: Path) -> str:
-        """Read a short human-readable preview from the end of a Claude session log."""
-        try:
-            lines = path.read_text(encoding="utf-8").splitlines()
-        except OSError:
-            return ""
-
-        for line in reversed(lines):
-            try:
-                payload = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-
-            preview = ClaudeRunner._extract_preview_text(payload)
-            if preview:
-                return preview
-        return ""
-
-    @staticmethod
     def _extract_preview_text(payload: dict[str, object]) -> str:
         """Extract a useful preview string from one Claude session event."""
         event_type = payload.get("type")
         if event_type == "last-prompt":
             prompt = payload.get("lastPrompt")
             if isinstance(prompt, str):
-                return ClaudeRunner._normalize_preview(prompt)
+                return prompt
 
         message = payload.get("message")
         if isinstance(message, dict):
             content = message.get("content")
             if isinstance(content, str):
-                return ClaudeRunner._normalize_preview(content)
-            if isinstance(content, list):
-                parts: list[str] = []
-                for item in content:
-                    if not isinstance(item, dict):
-                        continue
-                    text = item.get("text")
-                    if isinstance(text, str):
-                        parts.append(text)
-                if parts:
-                    return ClaudeRunner._normalize_preview(" ".join(parts))
+                return content
+            return content_text(content)
         return ""
-
-    @staticmethod
-    def _normalize_preview(text: str, limit: int = 60) -> str:
-        """Collapse whitespace and trim preview text for list display."""
-        collapsed = " ".join(text.split())
-        if len(collapsed) <= limit:
-            return collapsed
-        return collapsed[-limit:]

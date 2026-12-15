@@ -3,10 +3,10 @@
 import json
 from unittest.mock import patch
 
-import tomllib
 from typer.testing import CliRunner
 
 from ctxforge.console.application import app
+from ctxforge.spec.loader import load_project
 from ctxforge.spec.schema import ProfileCliSection
 from ctxforge.storage.profile_writer import write_profile
 
@@ -62,9 +62,8 @@ def test_set_interval_updates_project_config(ctxforge_project, monkeypatch):
     assert result.exit_code == 0, result.output
     assert "interval to 5" in result.output
 
-    with open(ctxforge_project / ".ctxforge" / "project.toml", "rb") as f:
-        data = tomllib.load(f)
-    assert data["mempalace"]["checkpoint_interval"] == 5
+    project = load_project(ctxforge_project / ".ctxforge")
+    assert project.mempalace.checkpoint_interval == 5
 
 
 def test_set_interval_clears_managed_hooks_instead_of_status_namespace(

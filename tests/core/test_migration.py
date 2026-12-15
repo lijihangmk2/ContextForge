@@ -1,6 +1,9 @@
 """Tests for schema migration."""
 
 from pathlib import Path
+from unittest.mock import patch
+
+import pytest
 
 try:
     import tomllib
@@ -8,6 +11,7 @@ except ModuleNotFoundError:  # pragma: no cover - Python 3.10 fallback
     import tomli as tomllib
 
 from ctxforge.core.migration import migrate_profile, needs_migration
+from ctxforge.spec.loader import load_profile
 from ctxforge.spec.schema import (
     CURRENT_PROFILE_VERSION,
     CliConfig,
@@ -18,6 +22,7 @@ from ctxforge.spec.schema import (
     ProjectConfig,
     ProjectSection,
     RoleSection,
+    ToolDefinition,
 )
 from ctxforge.storage.profile_writer import write_profile
 
@@ -120,6 +125,21 @@ class TestMigrateProfile:
         assert result.cli.name is None
         assert result.cli.auto_approve is False
         assert result.memory == MemorySection()
+
+    @pytest.mark.parametrize("interactive", [False, True])
+    def test_v4_migrates_enabled_tools_from_disk(self, tmp_path: Path, interactive: bool):
+        path = tmp_path / "profile.toml"
+        path.write_text(
+            'schema_version = 4\n[profile]\nname = "dev"\n[tools]\nenabled = ["one"]\n'
+        )
+        project = _make_project_config()
+        project.tools = {name: ToolDefinition(command=name) for name in ("one", "two")}
+        with patch("sys.stdin.isatty", return_value=interactive):
+            migrate_profile(load_profile(path), project, path)
+        updated = load_profile(path)
+        assert updated.tools.disabled == ["two"]
+        assert updated.tools.enabled is None
+        assert "usermemo.md" in updated.work_record.files
 
     def test_v6_to_v7_adds_memory_defaults(self, tmp_path: Path):
         profile_path = tmp_path / "profile.toml"

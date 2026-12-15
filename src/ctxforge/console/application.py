@@ -18,7 +18,7 @@ from ctxforge.console.commands.tool import tool_app
 
 app = typer.Typer(
     name="ctxforge",
-    help="AI role-matrix context manager.",
+    help="Manage project context and profiles for Claude Code and Codex.",
     no_args_is_help=True,
     add_completion=False,
 )
@@ -41,7 +41,7 @@ def main_callback(
         is_eager=True,
     ),
 ) -> None:
-    """AI role-matrix context manager."""
+    """Handle global options before dispatching the command."""
 
 
 app.command(name="init")(init_command)

@@ -12,6 +12,11 @@ from ctxforge.runner.codex import CodexRunner
 
 
 class TestCodexRunner:
+    @pytest.fixture(autouse=True)
+    def isolated_sessions(self, tmp_path: Path, monkeypatch):
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+        monkeypatch.delenv("CODEX_HOME", raising=False)
+
     def test_run_success(self):
         runner = CodexRunner()
         base_cmd = runner._base_command()
@@ -124,6 +129,43 @@ class TestCodexRunner:
         callback.assert_called_once_with("sid-123")
         assert result.session_id == "sid-123"
 
+    def test_run_waits_for_session_file_mtime_after_process_exit(self):
+        runner = CodexRunner()
+        mock_proc = MagicMock()
+        mock_proc.poll.side_effect = [None, 0]
+        mock_proc.wait.return_value = 0
+
+        with (
+            patch("ctxforge.runner.codex.subprocess.Popen", return_value=mock_proc),
+            patch.object(runner, "find_latest_session_id", return_value="sid-123"),
+            patch.object(
+                runner,
+                "_get_session_mtime",
+                side_effect=[100.0, 100.0, 101.0],
+            ) as mock_get_mtime,
+            patch("ctxforge.runner.codex.time.sleep"),
+        ):
+            result = runner.run("system context")
+
+        assert result.session_id == "sid-123"
+        assert mock_get_mtime.call_count == 3
+
+    def test_discovery_ignores_background_threads_and_uses_real_id(self, tmp_path: Path):
+        root = tmp_path / ".codex" / "sessions"
+        root.mkdir(parents=True)
+        for index, source in enumerate(["vscode", "exec", {"subAgent": {}}]):
+            meta = {
+                "id": f"thread-{index}",
+                "session_id": "tree-id",
+                "source": source,
+                "cwd": str(tmp_path),
+                "timestamp": "2026-01-02T00:00:00Z",
+            }
+            (root / f"{index}.jsonl").write_text(json.dumps({
+                "type": "session_meta", "payload": meta,
+            }))
+        assert CodexRunner().find_latest_session_id(tmp_path) == "thread-0"
+
     def test_list_sessions_sorted_by_modified_time(self, tmp_path: Path):
         runner = CodexRunner()
         repo_cwd = tmp_path / "repo"
@@ -220,6 +262,22 @@ class TestCodexRunner:
 
         assert len(sessions) == 1
         assert "恢复哪个 session" in sessions[0].preview
+
+    def test_session_preview_skips_bad_events_and_spans_blocks(self, tmp_path: Path):
+        sessions = tmp_path / ".codex" / "sessions"
+        sessions.mkdir(parents=True)
+        meta = {
+            "type": "session_meta",
+            "payload": {"id": "real", "cwd": "/repo", "timestamp": "2026-04-01T00:00:00Z"},
+        }
+        event = {"type": "event_msg", "payload": {"message": "x" * 70000 + " done"}}
+        (sessions / "good.jsonl").write_text(
+            json.dumps(meta) + "\n" + json.dumps(event) + "\n[]\n{"
+        )
+        (sessions / "broken.jsonl").write_text("[]")
+        found = CodexRunner().list_sessions()
+        assert len(found) == 1
+        assert found[0].preview == "x" * 55 + " done"
 
     def test_run_failure(self):
         runner = CodexRunner()

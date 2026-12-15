@@ -104,6 +104,8 @@ class TestCtxUpdate:
         assert call_args[0] == "claude"
         assert "--no-session-persistence" in call_args
         assert "-p" in call_args
+        assert "usermemo.md" in call_args[-1]
+        assert "$ARGUMENTS" not in call_args[-1]
 
     def test_update_explicit_profile(self, ctxforge_project: Path, monkeypatch):
         monkeypatch.chdir(ctxforge_project)
@@ -134,6 +136,8 @@ class TestCtxCompress:
         assert call_args[0] == "claude"
         assert "--no-session-persistence" in call_args
         assert "-p" in call_args
+        assert "usermemo.md" in call_args[-1]
+        assert "$ARGUMENTS" not in call_args[-1]
 
     def test_compress_explicit_profile(self, ctxforge_project: Path, monkeypatch):
         monkeypatch.chdir(ctxforge_project)

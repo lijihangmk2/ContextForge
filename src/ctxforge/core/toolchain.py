@@ -66,18 +66,21 @@ def build_mcp_config(
     project: ProjectConfig,
     *,
     extra_servers: dict[str, dict[str, object]] | None = None,
+    results: list[ToolCheckResult] | None = None,
 ) -> Path | None:
     """Generate a temporary MCP config JSON for available tools.
 
     Returns the path to the temp file, or None if no tools are available.
-    The caller is responsible for cleanup (though the OS will clean /tmp).
+    The caller removes the file after the session ends.
     """
     servers: dict[str, dict[str, object]] = {}
-    for name in _active_tool_names(profile, project):
-        tool = project.tools[name]
-        result = check_tool(name, tool)
+    if results is None:
+        results = resolve_tools(profile, project)
+    for result in results:
         if not result.ok:
             continue
+        name = result.name
+        tool = project.tools[name]
         server: dict[str, object] = {"command": tool.command}
         if tool.args:
             server["args"] = tool.args

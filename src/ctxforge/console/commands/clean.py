@@ -3,26 +3,17 @@
 from __future__ import annotations
 
 import shutil
-import sys
 from pathlib import Path
 
 import typer
 from rich.console import Console
 
+from ctxforge.core.project import CTXFORGE_DIR
+from ctxforge.interaction import confirm
+from ctxforge.storage.claude_settings import sync_claude_memory_hooks
+from ctxforge.storage.commands_writer import COMMAND_FILES
+
 console = Console()
-
-CTXFORGE_DIR = ".ctxforge"
-_COMMAND_FILES = ["ctx-profile.md", "ctx-files.md", "ctx-update.md", "ctx-compress.md"]
-
-
-def _confirm(text: str, default: bool = False) -> bool:
-    """Yes/no prompt bypassing readline."""
-    hint = "Y/n" if default else "y/N"
-    console.print(f"{text} \\[{hint}]: ", end="")
-    value = sys.stdin.readline().strip().lower()
-    if not value:
-        return default
-    return value in ("y", "yes")
 
 
 def clean_command(
@@ -41,10 +32,11 @@ def clean_command(
         console.print(f"[yellow]Nothing to clean:[/yellow] {CTXFORGE_DIR}/ not found.")
         return
 
-    if not _confirm(f"Delete {ctxforge_dir} and all its contents?"):
+    if not confirm(f"Delete {ctxforge_dir} and all its contents?"):
         console.print("Cancelled.")
         return
 
+    sync_claude_memory_hooks(path, None)
     shutil.rmtree(ctxforge_dir)
     console.print(f"[bold green]Removed[/bold green] {CTXFORGE_DIR}/")
 
@@ -52,7 +44,7 @@ def clean_command(
     commands_dir = path / ".claude" / "commands"
     if commands_dir.is_dir():
         removed = []
-        for name in _COMMAND_FILES:
+        for name in COMMAND_FILES.values():
             cmd_file = commands_dir / name
             if cmd_file.exists():
                 cmd_file.unlink()

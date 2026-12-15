@@ -29,7 +29,6 @@ EXTENSION_MAP: dict[str, str] = {
     ".exs": "elixir",
     ".lua": "lua",
     ".r": "r",
-    ".R": "r",
     ".dart": "dart",
     ".zig": "zig",
     ".vue": "vue",

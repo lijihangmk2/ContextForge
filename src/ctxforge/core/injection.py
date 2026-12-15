@@ -8,50 +8,31 @@ from ctxforge.spec.schema import ProfileConfig
 
 
 class SimpleInjection:
-    """Concatenate role prompt + key file contents + user prompt."""
+    """Build prompts with the role and paths of existing context files."""
 
     def __init__(self, project_root: Path) -> None:
         self._root = project_root
 
     def build(self, profile: ProfileConfig, user_prompt: str) -> str:
-        """Assemble the full prompt.
-
-        Order is determined by profile.injection.order:
-          - "role_first": role → work record → key files → user prompt
-          - "files_first": key files → work record → role → user prompt
-        """
-        role_part = self._role_section(profile)
-        record_part = self._work_record_section(profile)
-        files_part = self._files_section(profile)
-        user_part = user_prompt.strip()
-
-        if profile.injection.order == "files_first":
-            parts = [files_part, record_part, role_part, user_part]
-        else:
-            parts = [role_part, record_part, files_part, user_part]
-
-        return "\n\n".join(p for p in parts if p)
+        """Append the user message after the ordered context sections."""
+        return self._assemble(profile, user_prompt.strip())
 
     def build_system(
         self, profile: ProfileConfig, language: str | None = None
     ) -> str:
-        """Build a system prompt (no user prompt) for interactive mode.
+        """Append the output language after the ordered context sections."""
+        return self._assemble(profile, self._language_section(language))
 
-        Sections are ordered according to ``profile.injection.order``:
-          - "role_first": role → work record → key files → language
-          - "files_first": key files → work record → role → language
-        """
-        role_part = self._role_section(profile)
-        record_part = self._work_record_section(profile)
-        files_part = self._files_section(profile)
-        lang_part = self._language_section(language)
-
+    def _assemble(self, profile: ProfileConfig, tail: str) -> str:
+        parts = [
+            self._role_section(profile),
+            self._work_record_section(profile),
+            self._files_section(profile),
+        ]
         if profile.injection.order == "files_first":
-            parts = [files_part, record_part, role_part, lang_part]
-        else:
-            parts = [role_part, record_part, files_part, lang_part]
-
-        return "\n\n".join(p for p in parts if p)
+            parts.reverse()
+        parts.append(tail)
+        return "\n\n".join(part for part in parts if part)
 
     def _role_section(self, profile: ProfileConfig) -> str:
         prompt = profile.role.prompt.strip()
@@ -129,7 +110,7 @@ class SimpleInjection:
         ]
         if profile.key_files.paths:
             file_list = ", ".join(profile.key_files.paths)
-            parts.append(f"Key files loaded: {file_list}.")
+            parts.append(f"Configured key files: {file_list}.")
         parts.append(
             "Briefly confirm (2-3 lines) that you have received this context "
             f"and are ready.{lang_hint}"
@@ -152,7 +133,7 @@ class SimpleInjection:
         file_list = ", ".join(profile.key_files.paths)
         return (
             f'You are now operating as profile "{role_name}". '
-            f"Key files loaded: {file_list}.\n\n"
+            f"Configured key files: {file_list}.\n\n"
             "Before we begin, please analyze the key files and compress any that are too large. "
             "For each file, decide whether to compress, merge with related files, or keep as-is. "
             "Compression guidelines:\n"

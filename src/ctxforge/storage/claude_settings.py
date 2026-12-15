@@ -6,74 +6,63 @@ import json
 import shlex
 import shutil
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 from ctxforge.core.memory import MemoryBinding
+from ctxforge.storage import write_text_atomic
 
-HOOK_MARKER = "ctxforge hook memory"
+
+@dataclass(frozen=True)
+class ClaudeHookStatus:
+    settings_path: Path
+    managed: bool
 
 
-def sync_claude_memory_hooks(
-    project_root: Path,
-    binding: MemoryBinding | None,
-) -> None:
-    """Synchronize ctxforge-managed memory hooks into Claude settings."""
-    settings_path = project_root / ".claude" / "settings.local.json"
-    data = _load_settings(settings_path)
-    hooks = data.get("hooks")
-    if not isinstance(hooks, dict):
-        hooks = {}
-        data["hooks"] = hooks
+def inspect_claude_hooks(project_root: Path) -> ClaudeHookStatus:
+    path = project_root / ".claude" / "settings.local.json"
+    data = _load_settings(path)
+    hooks = data.get("hooks") if data else None
+    managed = isinstance(hooks, dict) and _without_managed_hooks(hooks) != hooks
+    return ClaudeHookStatus(path, managed)
 
-    _remove_managed_hooks(hooks)
 
+def sync_claude_memory_hooks(project_root: Path, binding: MemoryBinding | None) -> None:
+    """Edit only managed hooks and avoid rewriting unrelated user settings."""
+    path = project_root / ".claude" / "settings.local.json"
+    data = _load_settings(path)
+    if data is None:
+        return
+    original = data.get("hooks", {})
+    if not isinstance(original, dict):
+        return
+
+    hooks = _without_managed_hooks(original)
     if binding is not None:
-        hooks["Stop"] = hooks.get("Stop", [])
-        hooks["PreCompact"] = hooks.get("PreCompact", [])
-        if not isinstance(hooks["Stop"], list):
-            hooks["Stop"] = []
-        if not isinstance(hooks["PreCompact"], list):
-            hooks["PreCompact"] = []
-        hooks["Stop"].append(_build_stop_hook(binding))
-        hooks["PreCompact"].append(_build_precompact_hook(binding))
+        events = {"Stop": "stop"}
+        if binding.save_on_precompact:
+            events["PreCompact"] = "precompact"
+        for key, event in events.items():
+            entries = hooks.setdefault(key, [])
+            if not isinstance(entries, list):
+                return
+            entries.append(_build_hook(event, binding))
 
-    _cleanup_empty_hooks(data)
-    settings_path.parent.mkdir(parents=True, exist_ok=True)
-    settings_path.write_text(
-        json.dumps(data, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
-
-
-def _build_stop_hook(binding: MemoryBinding) -> dict[str, object]:
-    return {
-        "matcher": "*",
-        "hooks": [
-            {
-                "type": "command",
-                "command": _hook_command(
-                    event="stop",
-                    binding=binding,
-                ),
-                "timeout": 30,
-            }
-        ],
-    }
+    if hooks == original:
+        return
+    if hooks:
+        data["hooks"] = hooks
+    else:
+        data.pop("hooks", None)
+    write_text_atomic(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
 
 
-def _build_precompact_hook(binding: MemoryBinding) -> dict[str, object]:
-    return {
-        "hooks": [
-            {
-                "type": "command",
-                "command": _hook_command(
-                    event="precompact",
-                    binding=binding,
-                ),
-                "timeout": 30,
-            }
-        ],
-    }
+def _build_hook(event: str, binding: MemoryBinding) -> dict[str, object]:
+    command = {"type": "command", "command": _hook_command(event, binding), "timeout": 30}
+    entry: dict[str, object] = {"hooks": [command]}
+    if event == "stop":
+        entry["matcher"] = "*"
+    return entry
 
 
 def _hook_command(event: str, binding: MemoryBinding) -> str:
@@ -105,55 +94,54 @@ def _ctxforge_hook_runner() -> list[str]:
     return [sys.executable, "-m", "ctxforge"]
 
 
-def _load_settings(settings_path: Path) -> dict[str, object]:
+def _load_settings(settings_path: Path) -> dict[str, object] | None:
     if not settings_path.exists():
         return {}
     try:
         raw = json.loads(settings_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
-    return raw if isinstance(raw, dict) else {}
+    except (OSError, ValueError):
+        return None
+    return raw if isinstance(raw, dict) else None
 
 
-def _remove_managed_hooks(hooks: dict[str, object]) -> None:
+def _without_managed_hooks(hooks: dict[str, object]) -> dict[str, object]:
+    """Filter generated commands, preserving unrelated entries verbatim."""
+    result = hooks.copy()
     for key in ("Stop", "PreCompact"):
         entries = hooks.get(key)
         if not isinstance(entries, list):
             continue
-        kept_entries: list[dict[str, object]] = []
+        kept: list[object] = []
         for entry in entries:
-            if not isinstance(entry, dict):
+            if not isinstance(entry, dict) or not isinstance(entry.get("hooks"), list):
+                kept.append(entry)
                 continue
-            hook_list = entry.get("hooks")
-            if not isinstance(hook_list, list):
-                kept_entries.append(entry)
+            commands = entry["hooks"]
+            filtered = [command for command in commands if not _is_managed_hook(command)]
+            if len(filtered) == len(commands):
+                kept.append(entry)
                 continue
-            filtered = [
-                hook
-                for hook in hook_list
-                if not _is_managed_hook(hook)
-            ]
             if filtered:
-                updated = dict(entry)
-                updated["hooks"] = filtered
-                kept_entries.append(updated)
-        if kept_entries:
-            hooks[key] = kept_entries
+                kept.append({**entry, "hooks": filtered})
+        if kept or not entries:
+            result[key] = kept
         else:
-            hooks.pop(key, None)
+            result.pop(key)
+    return result
 
 
 def _is_managed_hook(hook: object) -> bool:
     if not isinstance(hook, dict):
         return False
     command = hook.get("command")
-    return isinstance(command, str) and HOOK_MARKER in command
-
-
-def _cleanup_empty_hooks(data: dict[str, object]) -> None:
-    hooks = data.get("hooks")
-    if not isinstance(hooks, dict):
-        data.pop("hooks", None)
-        return
-    if not hooks:
-        data.pop("hooks", None)
+    if not isinstance(command, str):
+        return False
+    try:
+        parts = shlex.split(command)
+    except ValueError:
+        return False
+    if len(parts) < 3:
+        return False
+    if parts[1:3] == ["-m", "ctxforge"]:
+        return parts[3:5] == ["hook", "memory"]
+    return Path(parts[0]).stem == "ctxforge" and parts[1:3] == ["hook", "memory"]

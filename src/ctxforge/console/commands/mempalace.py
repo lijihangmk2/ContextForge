@@ -2,36 +2,25 @@
 
 from __future__ import annotations
 
-import json
-from pathlib import Path
-
 import typer
 from rich.console import Console
 
+from ctxforge.console.common import get_project
 from ctxforge.core.memory import (
-    MemoryBinding,
     build_mempalace_mcp_server,
     load_memory_preload,
     resolve_memory_binding,
+    resolve_palace_path,
     validate_mempalace_installation,
 )
 from ctxforge.core.profile import ProfileManager
-from ctxforge.core.project import Project
 from ctxforge.exceptions import CForgeError
-from ctxforge.storage.claude_settings import sync_claude_memory_hooks
+from ctxforge.storage.claude_settings import inspect_claude_hooks, sync_claude_memory_hooks
 from ctxforge.storage.project_writer import write_project
 
 console = Console()
 app = typer.Typer(help="Manage MemPalace integration.", no_args_is_help=True)
 set_app = typer.Typer(help="Configure MemPalace settings.", no_args_is_help=True)
-
-
-def _load_project() -> Project:
-    try:
-        return Project.load()
-    except CForgeError as e:
-        console.print(f"[red]Error:[/red] {e}")
-        raise typer.Exit(1)
 
 
 def _runtime_status_text(ok: bool, message: str = "") -> str:
@@ -43,7 +32,7 @@ def _runtime_status_text(ok: bool, message: str = "") -> str:
 @app.command("enable")
 def enable_command() -> None:
     """Enable project-level MemPalace integration."""
-    project = _load_project()
+    project = get_project()
     project.config.mempalace.enabled = True
     runtime = validate_mempalace_installation()
     if not runtime.ok:
@@ -63,7 +52,7 @@ def enable_command() -> None:
 @app.command("disable")
 def disable_command() -> None:
     """Disable project-level MemPalace integration."""
-    project = _load_project()
+    project = get_project()
     project.config.mempalace.enabled = False
     write_project(project.ctxforge_dir / "project.toml", project.config)
     sync_claude_memory_hooks(project.root, None)
@@ -73,18 +62,13 @@ def disable_command() -> None:
 @app.command("status")
 def status_command() -> None:
     """Show project-level MemPalace status and availability."""
-    project = _load_project()
-    binding = resolve_memory_binding_for_status(project)
+    project = get_project()
     runtime = validate_mempalace_installation()
     mempalace = project.config.mempalace
 
     console.print("[bold]MemPalace[/bold]")
     console.print(f"  Enabled: {'yes' if mempalace.enabled else 'no'}")
-    palace_path = binding.palace_path if binding is not None else (
-        project.root / ".ctxforge" / "memory" / "mempalace"
-        if not project.config.mempalace.palace_path
-        else project.config.mempalace.palace_path
-    )
+    palace_path = resolve_palace_path(project.root, mempalace)
     console.print(f"  Palace path: {palace_path}")
     console.print(f"  Runtime: {_runtime_status_text(runtime.ok, runtime.message)}")
     console.print(f"  Autoload: {'yes' if mempalace.autoload else 'no'}")
@@ -100,25 +84,21 @@ def debug_command(
     ),
 ) -> None:
     """Inspect MemPalace wiring and likely failure points."""
-    project = _load_project()
-    pm = ProfileManager(project.ctxforge_dir / "profiles")
+    project = get_project()
+    pm = ProfileManager(project.profiles_dir)
     try:
         profile_name = pm.resolve(profile)
+        profile_config = pm.load(profile_name)
     except CForgeError as e:
         console.print(f"[red]Error:[/red] {e}")
         raise typer.Exit(1)
 
-    profile_config = pm.load(profile_name)
     binding = resolve_memory_binding(project.root, profile_name, project.config)
     runtime = validate_mempalace_installation()
     preload = load_memory_preload(binding)
-    hook_status = _inspect_claude_hooks(project.root)
-    cli_name = profile_config.cli.name or "unknown"
-    palace_path = (
-        binding.palace_path
-        if binding is not None
-        else project.root / ".ctxforge" / "memory" / "mempalace"
-    )
+    hook_status = inspect_claude_hooks(project.root)
+    cli_name = profile_config.cli.name or project.config.cli.active or "unknown"
+    palace_path = resolve_palace_path(project.root, project.config.mempalace)
     mcp_server = build_mempalace_mcp_server(binding)
 
     console.print("[bold]MemPalace Debug[/bold]")
@@ -162,16 +142,12 @@ def debug_command(
             console.print(f"    - {reason}")
 
 
-def resolve_memory_binding_for_status(project: Project) -> MemoryBinding | None:
-    return resolve_memory_binding(project.root, "status", project.config)
-
-
 @set_app.command("interval")
 def set_interval_command(
     value: int = typer.Argument(..., help="Save every N user messages."),
 ) -> None:
     """Set the MemPalace checkpoint interval for this project."""
-    project = _load_project()
+    project = get_project()
     if not project.config.mempalace.enabled:
         console.print(
             "[red]Error:[/red] MemPalace is not enabled for this project. "
@@ -191,30 +167,6 @@ def set_interval_command(
 
 
 app.add_typer(set_app, name="set")
-
-
-class _ClaudeHookStatus:
-    def __init__(self, settings_path: Path, managed: bool) -> None:
-        self.settings_path = settings_path
-        self.managed = managed
-
-
-def _inspect_claude_hooks(project_root: Path) -> _ClaudeHookStatus:
-    settings_path = project_root / ".claude" / "settings.local.json"
-    if not settings_path.exists():
-        return _ClaudeHookStatus(settings_path, False)
-    try:
-        raw = json.loads(settings_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return _ClaudeHookStatus(settings_path, False)
-    hooks = raw.get("hooks") if isinstance(raw, dict) else None
-    if not isinstance(hooks, dict):
-        return _ClaudeHookStatus(settings_path, False)
-    serialized = json.dumps(hooks, ensure_ascii=False)
-    return _ClaudeHookStatus(
-        settings_path,
-        "ctxforge hook memory" in serialized,
-    )
 
 
 def _likely_causes(

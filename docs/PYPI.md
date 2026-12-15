@@ -1,43 +1,34 @@
 # ctxforge
 
-Simple context manager for AI CLI tools.
+Give Claude Code or Codex a project-specific role, reading list and work records.
+Switch between profiles to keep development and review sessions separate.
 
-Define AI work profiles, select key files, and launch your AI CLI with project context injected automatically.
+## Quick start
 
-## Install
+Use Python 3.10 or later with `claude` or `codex` on your PATH.
+The ctxforge integration for Claude Code has gone unmaintained for a long time.
+Compatibility with recent Claude Code versions is unverified.
 
-```bash
-pip install ctxforge
-```
-
-Requires Python >= 3.10 and at least one AI CLI (e.g. Claude Code, Codex).
-
-## Usage
+Run these commands from the project directory.
 
 ```bash
-ctxforge init          # scan project, create first profile
-ctxforge run           # start AI CLI with context
+python -m pip install ctxforge
+ctxforge init
 ```
 
-## Commands
+Choose your files and CLI, then accept the offer to launch. On your next visit,
+run `ctxforge run` to continue or start fresh. If you have multiple profiles,
+pass a name or choose one interactively.
 
-| Command | Description |
-|---------|-------------|
-| `ctxforge init` | Initialize project config and profile |
-| `ctxforge run [PROFILE]` | Start AI CLI session with context |
-| `ctxforge profile create NAME` | Create a new profile |
-| `ctxforge profile list` | List all profiles |
-| `ctxforge ctx profile` | Show profile configuration |
-| `ctxforge ctx files` | List key files with size info |
-| `ctxforge ctx update [--all]` | AI updates stale key files |
-| `ctxforge ctx compress [--all]` | AI compresses verbose key files |
-| `ctxforge cred …` | Manage system-level Claude/Codex credentials |
-| `ctxforge clean` | Remove all ctxforge configuration |
+```bash
+ctxforge profile list
+ctxforge ctx files
+ctxforge run
+```
 
-## Links
-
-- [GitHub](https://github.com/lijihangmk2/ContextForge)
-- [Documentation](https://github.com/lijihangmk2/ContextForge#readme)
+Profiles and local session history live in `.ctxforge/`. See the
+[usage guide](https://github.com/lijihangmk2/ContextForge#readme) for profile editing,
+context maintenance and credential management.
 
 ## License
 

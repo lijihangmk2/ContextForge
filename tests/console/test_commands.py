@@ -6,12 +6,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
 from typer.testing import CliRunner
 
+from ctxforge import __version__
 from ctxforge.console.application import app
 from ctxforge.core.profile import ProfileManager
 from ctxforge.core.project import Project
-from ctxforge.spec.schema import ProfileCliSection
+from ctxforge.spec.schema import CURRENT_PROJECT_VERSION, ProfileCliSection, ToolDefinition
 from ctxforge.storage.profile_writer import write_profile
 from ctxforge.storage.project_writer import write_project
 
@@ -31,8 +33,26 @@ class TestInitCommand:
                 input="English\n\ndefault\nGeneral assistant\nn\nn\n",
             )
         assert result.exit_code == 0, result.output
+        output = " ".join(result.output.split())
+        assert "integration for Claude Code has not been maintained for a long time" in output
         assert (tmp_path / ".ctxforge" / "project.toml").exists()
         assert (tmp_path / ".ctxforge" / "profiles" / "default" / "profile.toml").exists()
+
+    @pytest.mark.parametrize("detected", [["claude", "codex"], ["codex"]])
+    def test_init_marks_only_claude_as_unmaintained(self, tmp_path: Path, detected):
+        with (
+            patch("ctxforge.console.commands.init.detect_ai_clis", return_value=detected),
+            patch("ctxforge.console.commands.init.detect_doc_candidates", return_value=[]),
+        ):
+            choice = "2\n" if len(detected) == 2 else ""
+            result = runner.invoke(
+                app, ["init", str(tmp_path)], input=f"English\n\ndefault\n\n{choice}n\nn\n"
+            )
+        assert result.exit_code == 0, result.output
+        assert ("claude (unmaintained integration)" in result.output) == ("claude" in detected)
+        assert ("not been maintained" in result.output) == ("claude" in detected)
+        pm = ProfileManager(tmp_path / ".ctxforge" / "profiles")
+        assert pm.load("default").cli.name == "codex"
 
     def test_init_no_cli(self, tmp_path: Path):
         # language → key files prompt → profile name → description → auto_approve → decline run
@@ -149,6 +169,39 @@ class TestInitCommand:
         assert result.exit_code == 0, result.output
         assert "Existing profiles" in result.output
         assert "Updated" in result.output
+
+    def test_reinit_preserves_settings(self, ctxforge_project: Path):
+        project = Project.load(ctxforge_project)
+        config = project.config
+        config.project.description = "Keep this"
+        config.defaults.language = "Chinese"
+        config.defaults.model = "custom"
+        config.cli.active = "claude"
+        config.tools["example"] = ToolDefinition(command="example")
+        config.mempalace.enabled = True
+        write_project(project.ctxforge_dir / "project.toml", config)
+
+        with patch("ctxforge.console.commands.init.detect_ai_clis", return_value=["codex"]):
+            result = runner.invoke(app, ["init", str(ctxforge_project)], input="\nn\n")
+
+        assert result.exit_code == 0, result.output
+        updated = Project.load(ctxforge_project).config
+        assert updated.schema_version == CURRENT_PROJECT_VERSION
+        assert updated.cli.detected == ["codex"]
+        assert updated.cli.active == config.cli.active
+        assert updated.defaults == config.defaults
+        assert updated.project == config.project
+        assert updated.tools == config.tools
+        assert updated.mempalace == config.mempalace
+
+    def test_reinit_rejects_duplicate_profile(self, ctxforge_project: Path):
+        project = Project.load(ctxforge_project)
+        path = project.profiles_dir / "default" / "profile.toml"
+        original = path.read_bytes()
+        with patch("ctxforge.console.commands.init.detect_doc_candidates", return_value=[]):
+            result = runner.invoke(app, ["init", str(ctxforge_project)], input="\ny\n\ndefault\n")
+        assert result.exit_code == 1
+        assert path.read_bytes() == original
 
     def test_reinit_create_new_profile(self, ctxforge_project: Path):
         """Re-init with existing profiles, user creates a new one."""
@@ -371,6 +424,16 @@ class TestCredCommands:
         assert "No managed credentials found" in listed.output
 
 
+@pytest.fixture
+def isolated_cli(tmp_path: Path, monkeypatch):
+    """Run mocked CLI processes without consulting local session archives or installed CLIs."""
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    monkeypatch.setattr("ctxforge.console.commands.run.list_codex_threads", lambda **kw: None)
+    monkeypatch.setattr("ctxforge.console.commands.run.shutil.which", lambda name: f"/bin/{name}")
+
+
+@pytest.mark.usefixtures("isolated_cli")
 class TestLaunchSession:
     def test_launch_session_normal(self, ctxforge_project: Path):
         mock_result = MagicMock()
@@ -549,10 +612,6 @@ class TestLaunchSession:
         session_file = pm.profile_path("default").parent / ".session"
         session_file.write_text("real-codex-session", encoding="utf-8")
 
-        mock_result = MagicMock()
-        mock_result.returncode = 0
-        mock_result.ok = True
-        mock_result.session_id = None
         mock_proc = MagicMock()
         mock_proc.wait.return_value = 0
 
@@ -565,6 +624,31 @@ class TestLaunchSession:
         assert exit_code == 0
         call_args = mock_run.call_args[0][0]
         assert call_args[-2:] == ["resume", "real-codex-session"]
+
+    def test_launch_session_fails_early_when_profile_cli_is_missing(
+        self, ctxforge_project: Path,
+    ):
+        from ctxforge.console.commands.run import launch_session
+
+        pm = ProfileManager(ctxforge_project / ".ctxforge" / "profiles")
+        profile = pm.load("default")
+        profile.cli = ProfileCliSection(name="codex")
+        write_profile(pm.profile_path("default"), profile)
+        session_file = pm.profile_path("default").parent / ".session"
+        session_file.write_text("real-codex-session", encoding="utf-8")
+
+        with (
+            patch("ctxforge.console.commands.run.shutil.which", return_value=None),
+            patch("ctxforge.console.commands.run.console.print") as mock_print,
+            patch("ctxforge.console.commands.run._ask_session_action") as mock_ask,
+        ):
+            exit_code = launch_session(ctxforge_project, "default")
+
+        assert exit_code == 1
+        mock_ask.assert_not_called()
+        rendered = " ".join(str(call.args[0]) for call in mock_print.call_args_list if call.args)
+        assert "configured to use 'codex'" in rendered
+        assert "ctxforge profile edit default" in rendered
 
     def test_launch_session_claude_resume_uses_saved_session(self, ctxforge_project: Path):
         from ctxforge.console.commands.run import launch_session
@@ -597,10 +681,6 @@ class TestLaunchSession:
         mock_result.ok = True
 
         with (
-            patch(
-                "ctxforge.console.commands.run._discover_claude_session_id",
-                return_value=None,
-            ),
             patch("ctxforge.runner.claude.subprocess.run", return_value=mock_result) as mock_run,
         ):
             exit_code = launch_session(ctxforge_project, "default")
@@ -696,7 +776,7 @@ class TestLaunchSession:
                 "ctxforge.console.commands.run.ClaudeRunner.list_sessions",
                 return_value=sessions,
             ),
-            patch("ctxforge.console.commands.run._load_profile_sessions", return_value=[]),
+            patch("ctxforge.console.commands.run.load_profile_sessions", return_value=[]),
             patch("sys.stdin", stdin),
             patch("sys.stdout.isatty", return_value=True),
             patch("ctxforge.console.commands.run.console.print") as mock_print,
@@ -720,6 +800,7 @@ class TestLaunchSession:
         mock_result = MagicMock()
         mock_result.returncode = 0
         mock_result.ok = True
+        mock_result.exit_code = 0
         mock_result.session_id = "real-codex-session"
 
         with (
@@ -752,19 +833,11 @@ class TestLaunchSession:
         profile.cli = ProfileCliSection(name="codex")
         write_profile(pm.profile_path("default"), profile)
 
-        mock_result = MagicMock()
-        mock_result.returncode = 0
-        mock_result.ok = True
-        mock_result.session_id = None
         mock_proc = MagicMock()
         mock_proc.poll.side_effect = [None, 0]
         mock_proc.wait.return_value = 0
 
         with (
-            patch(
-                "ctxforge.console.commands.run._discover_recent_codex_session_id",
-                return_value=None,
-            ),
             patch("ctxforge.runner.codex.subprocess.Popen", return_value=mock_proc) as mock_run,
             patch("ctxforge.runner.codex.CodexRunner.find_latest_session_id", return_value=None),
         ):
@@ -784,18 +857,10 @@ class TestLaunchSession:
         profile.cli = ProfileCliSection(name="codex")
         write_profile(pm.profile_path("default"), profile)
 
-        mock_result = MagicMock()
-        mock_result.returncode = 0
-        mock_result.ok = True
-        mock_result.session_id = None
         mock_proc = MagicMock()
         mock_proc.wait.return_value = 0
 
         with (
-            patch(
-                "ctxforge.console.commands.run._discover_recent_codex_session_id",
-                return_value=None,
-            ),
             patch("ctxforge.console.commands.run._ask_session_action", return_value="list_all"),
             patch(
                 "ctxforge.console.commands.run._select_codex_global_session",
@@ -836,10 +901,6 @@ class TestLaunchSession:
             encoding="utf-8",
         )
 
-        mock_result = MagicMock()
-        mock_result.returncode = 0
-        mock_result.ok = True
-        mock_result.session_id = None
         mock_proc = MagicMock()
         mock_proc.wait.return_value = 0
 
@@ -863,18 +924,12 @@ class TestLaunchSession:
         profile.cli = ProfileCliSection(name="codex")
         write_profile(pm.profile_path("default"), profile)
 
-        mock_result = MagicMock()
-        mock_result.returncode = 0
-        mock_result.ok = True
-        mock_result.session_id = None
+        session_file = pm.profile_path("default").parent / ".session"
+        session_file.write_text("recent-codex-session", encoding="utf-8")
         mock_proc = MagicMock()
         mock_proc.wait.return_value = 0
 
         with (
-            patch(
-                "ctxforge.console.commands.run._discover_recent_codex_session_id",
-                return_value="recent-codex-session",
-            ),
             patch("ctxforge.console.commands.run._ask_session_action", return_value="list"),
             patch(
                 "ctxforge.console.commands.run._select_codex_session",
@@ -900,18 +955,12 @@ class TestLaunchSession:
         profile.cli = ProfileCliSection(name="codex")
         write_profile(pm.profile_path("default"), profile)
 
-        mock_result = MagicMock()
-        mock_result.returncode = 0
-        mock_result.ok = True
-        mock_result.session_id = None
+        session_file = pm.profile_path("default").parent / ".session"
+        session_file.write_text("recent-codex-session", encoding="utf-8")
         mock_proc = MagicMock()
         mock_proc.wait.return_value = 0
 
         with (
-            patch(
-                "ctxforge.console.commands.run._discover_recent_codex_session_id",
-                return_value="recent-codex-session",
-            ),
             patch("ctxforge.console.commands.run._ask_session_action", return_value="list_all"),
             patch(
                 "ctxforge.console.commands.run._select_codex_global_session",
@@ -946,7 +995,7 @@ class TestLaunchSession:
         stdin = io.StringIO("1\n")
         with (
             patch("ctxforge.console.commands.run.CodexRunner.list_sessions", return_value=sessions),
-            patch("ctxforge.console.commands.run._load_profile_sessions", return_value=[]),
+            patch("ctxforge.console.commands.run.load_profile_sessions", return_value=[]),
             patch("sys.stdin", stdin),
             patch("sys.stdout.isatty", return_value=True),
             patch("ctxforge.console.commands.run.console.print") as mock_print,
@@ -979,7 +1028,7 @@ class TestLaunchSession:
                 "ctxforge.console.commands.run.CodexRunner.list_sessions",
                 return_value=sessions,
             ) as mock_list_sessions,
-            patch("ctxforge.console.commands.run._load_profile_sessions", return_value=[]),
+            patch("ctxforge.console.commands.run.load_profile_sessions", return_value=[]),
             patch("sys.stdin", stdin),
             patch("sys.stdout.isatty", return_value=True),
         ):
@@ -1076,7 +1125,128 @@ class TestLaunchSession:
         mock_list_sessions.assert_not_called()
 
 
+@pytest.mark.usefixtures("isolated_cli")
+class TestCodexHistoryMenu:
+    @pytest.fixture
+    def profile_dir(self, ctxforge_project: Path, monkeypatch):
+        monkeypatch.chdir(ctxforge_project)
+        pm = ProfileManager(Project.load().profiles_dir)
+        profile = pm.load("default")
+        profile.cli = ProfileCliSection(name="codex")
+        write_profile(pm.profile_path("default"), profile)
+        return pm.profile_path("default").parent
+
+    @staticmethod
+    def thread(number):
+        from ctxforge.runner.codex import CodexSessionInfo
+
+        now = datetime.now(timezone.utc)
+        return CodexSessionInfo(f"thread-{number}", "/other/project", now, now, None, "topic")
+
+    def test_global_selection_across_pages(self, profile_dir: Path):
+        from ctxforge.console.commands.run import launch_session
+        from ctxforge.storage.sessions import load_profile_sessions
+
+        threads = [self.thread(i) for i in range(1, 22)]
+        stdin = io.StringIO("invalid\nLA\nn\np\nn\n1\n21\n")
+        with (
+            patch("sys.stdin", stdin),
+            patch.object(stdin, "isatty", return_value=True),
+            patch("ctxforge.console.commands.run.list_codex_threads",
+                  side_effect=[threads, threads[-1:]]) as history,
+            patch("ctxforge.runner.codex.subprocess.Popen") as launch,
+        ):
+            launch.return_value.wait.return_value = 0
+            assert launch_session(Path.cwd(), "default") == 0
+        launch.assert_called_once_with(["codex", "resume", "thread-21"])
+        assert history.call_args_list[0].kwargs == {"cwd": None}
+        assert history.call_args_list[1].kwargs == {"cwd": None, "ids": {"thread-21"}}
+        assert (profile_dir / ".session").read_text() == "thread-21"
+        saved, = load_profile_sessions(profile_dir)
+        assert (saved.cwd, saved.preview) == ("/other/project", "topic")
+
+    @pytest.mark.parametrize("cancel", [False, True])
+    def test_empty_or_cancelled_project_list_never_launches(self, profile_dir: Path, cancel):
+        with (
+            patch("ctxforge.console.commands.run._ask_session_action", return_value="list"),
+            patch("ctxforge.console.commands.run.list_codex_threads",
+                  return_value=[self.thread(1)] if cancel else []) as history,
+            patch("ctxforge.runner.codex.CodexRunner.list_sessions") as logs,
+            patch("ctxforge.runner.codex.subprocess.Popen") as launch,
+        ):
+            result = runner.invoke(app, ["run"], input="\n")
+        assert result.exit_code == 0, result.output
+        history.assert_called_once_with(cwd=Path.cwd())
+        launch.assert_not_called()
+        logs.assert_not_called()
+        assert not (profile_dir / ".session").exists()
+
+    def test_failed_resume_preserves_previous_session(self, profile_dir: Path):
+        from ctxforge.storage.sessions import record_session
+
+        for number in (1, 2):
+            thread = self.thread(number)
+            record_session(profile_dir, thread.session_id, Path.cwd(), [thread])
+        index = (profile_dir / "sessions.json").read_bytes()
+        with (
+            patch("ctxforge.console.commands.run._ask_session_action", return_value="list"),
+            patch("ctxforge.console.commands.run.list_codex_threads",
+                  return_value=[self.thread(1)]) as history,
+            patch("ctxforge.runner.codex.subprocess.Popen") as launch,
+        ):
+            launch.return_value.wait.return_value = 1
+            result = runner.invoke(app, ["run"], input="1\n")
+        assert result.exit_code == 1, result.output
+        history.assert_called_once_with(cwd=None, ids={"thread-1", "thread-2"})
+        launch.assert_called_once_with(["codex", "resume", "thread-1"])
+        assert (profile_dir / ".session").read_text() == "thread-2"
+        assert (profile_dir / "sessions.json").read_bytes() == index
+
+    def test_missing_metadata_keeps_previous_cwd_and_preview(self, profile_dir: Path):
+        from ctxforge.storage.sessions import load_profile_sessions, record_session
+
+        record_session(profile_dir, "thread-1", Path.cwd(), [self.thread(1)])
+        record_session(profile_dir, "thread-1", Path.cwd(), [])
+        saved, = load_profile_sessions(profile_dir)
+        assert (saved.cwd, saved.preview) == ("/other/project", "topic")
+
+
+@pytest.mark.usefixtures("isolated_cli")
 class TestRunCommand:
+    def test_run_rejects_unknown_profile_even_with_multiple_choices(
+        self, ctxforge_project: Path, monkeypatch,
+    ):
+        monkeypatch.chdir(ctxforge_project)
+        pm = ProfileManager(Project.load().profiles_dir)
+        pm.create("second", cli_name="codex")
+        with patch("ctxforge.console.commands.run.get_runner") as get_runner:
+            result = runner.invoke(app, ["run", "typo"], input="1\n")
+        assert result.exit_code == 1
+        assert "typo" in result.output
+        get_runner.assert_not_called()
+
+    @pytest.mark.parametrize("failure", [False, True])
+    def test_run_removes_temporary_config(self, ctxforge_project: Path, monkeypatch, failure):
+        monkeypatch.chdir(ctxforge_project)
+        project = Project.load()
+        project.config.tools["example"] = ToolDefinition(command="example")
+        write_project(project.ctxforge_dir / "project.toml", project.config)
+        paths = []
+
+        def run_cli(args):
+            config = Path(args[args.index("--mcp-config") + 1])
+            paths.append(config)
+            assert "example" in json.loads(config.read_text())["mcpServers"]
+            if failure:
+                raise OSError("runner failed")
+            return MagicMock(returncode=0)
+
+        with patch("ctxforge.runner.claude.subprocess.run", side_effect=run_cli):
+            result = runner.invoke(app, ["run"])
+        assert result.exit_code == int(failure), result.output
+        assert len(paths) == 1
+        assert not paths[0].exists()
+
     def test_run_default_profile(self, ctxforge_project: Path, monkeypatch):
         monkeypatch.chdir(ctxforge_project)
         mock_result = MagicMock()
@@ -1119,6 +1289,7 @@ class TestProfileCommands:
         )
         assert result.exit_code == 0, result.output
         assert "Created profile 'reviewer'" in result.output
+        assert ProfileManager(Project.load().profiles_dir).load("reviewer").cli.name == "claude"
         assert (
             ctxforge_project / ".ctxforge" / "profiles" / "reviewer" / "profile.toml"
         ).exists()
@@ -1150,6 +1321,31 @@ class TestProfileCommands:
         monkeypatch.chdir(ctxforge_project)
         result = runner.invoke(app, ["profile", "create", "default"])
         assert result.exit_code == 1
+
+
+class TestToolSelection:
+    def test_invalid_profile_does_not_change_existing_profile(
+        self, ctxforge_project: Path, monkeypatch,
+    ):
+        monkeypatch.chdir(ctxforge_project)
+        project = Project.load()
+        project.config.tools["test"] = ToolDefinition(command="example")
+        write_project(project.ctxforge_dir / "project.toml", project.config)
+        result = runner.invoke(app, ["tool", "disable", "test", "-p", "typo"])
+        assert result.exit_code == 1
+        assert ProfileManager(project.profiles_dir).load("default").tools.disabled == []
+
+    def test_ambiguous_remove_requires_exact_name_in_scripts(
+        self, ctxforge_project: Path, monkeypatch,
+    ):
+        monkeypatch.chdir(ctxforge_project)
+        project = Project.load()
+        for name in ("test-one", "test-two"):
+            project.config.tools[name] = ToolDefinition(command=name)
+        write_project(project.ctxforge_dir / "project.toml", project.config)
+        result = runner.invoke(app, ["tool", "remove", "test"])
+        assert result.exit_code == 1
+        assert Project.load().config.tools == project.config.tools
 
 
 class TestCleanCommand:
@@ -1186,6 +1382,17 @@ class TestCleanCommand:
         assert not (commands_dir / "ctx-profile.md").exists()
         assert (commands_dir / "other.md").exists()
 
+    def test_clean_keeps_user_hooks(self, ctxforge_project: Path):
+        settings_path = ctxforge_project / ".claude" / "settings.local.json"
+        settings_path.parent.mkdir(exist_ok=True)
+        user_hook = {"type": "command", "command": "echo ctxforge hook memory"}
+        managed = {"type": "command", "command": "ctxforge hook memory --event stop"}
+        settings = {"hooks": {"Stop": [{"hooks": [user_hook, managed]}]}}
+        settings_path.write_text(json.dumps(settings))
+        result = runner.invoke(app, ["clean", str(ctxforge_project)], input="y\n")
+        assert result.exit_code == 0, result.output
+        assert json.loads(settings_path.read_text())["hooks"]["Stop"] == [{"hooks": [user_hook]}]
+
     def test_clean_nothing_to_clean(self, tmp_path: Path):
         result = runner.invoke(app, ["clean", str(tmp_path)])
         assert result.exit_code == 0, result.output
@@ -1195,7 +1402,7 @@ class TestCleanCommand:
 class TestVersionFlag:
     def test_version(self):
         result = runner.invoke(app, ["--version"])
-        assert "1.4.11" in result.output
+        assert result.output.strip() == f"ctxforge {__version__}"
 
 
 class TestSetProcTitle:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -14,17 +15,18 @@ from pathlib import Path
 
 from ctxforge.exceptions import RunnerError
 from ctxforge.runner.base import RunResult
+from ctxforge.runner.preview import content_text, read_preview
 
 
 @dataclass(frozen=True)
 class CodexSessionInfo:
-    """Discovered Codex session metadata."""
+    """One resumable thread. Modern Codex can store its history without a local path."""
 
     session_id: str
     cwd: str
     created_at: datetime
     modified_at: datetime
-    path: Path
+    path: Path | None
     preview: str = ""
 
 
@@ -58,6 +60,7 @@ class CodexRunner:
         if auto_approve:
             cmd.append("--dangerously-bypass-approvals-and-sandbox")
         started_at = datetime.now(timezone.utc)
+        cwd = Path.cwd()
 
         if resume_id:
             cmd.extend(["resume", resume_id])
@@ -74,21 +77,39 @@ class CodexRunner:
             raise RunnerError(f"Failed to run codex: {e}") from e
 
         discovered_session_id = None
+        initial_session_mtime: float | None = None
         if not resume_id:
             discovered_session_id = self._wait_for_session_id(
                 proc,
-                cwd=Path.cwd(),
+                cwd=cwd,
                 since=started_at,
             )
             if discovered_session_id and on_session_started is not None:
                 on_session_started(discovered_session_id)
+            if discovered_session_id:
+                initial_session_mtime = self._get_session_mtime(
+                    discovered_session_id,
+                    cwd=cwd,
+                    since=started_at,
+                )
 
         return_code = proc.wait()
 
         if not resume_id and discovered_session_id is None:
-            discovered_session_id = self.find_latest_session_id(Path.cwd(), since=started_at)
+            discovered_session_id = self.find_latest_session_id(cwd, since=started_at)
             if discovered_session_id and on_session_started is not None:
                 on_session_started(discovered_session_id)
+        elif (
+            not resume_id
+            and discovered_session_id is not None
+            and initial_session_mtime is not None
+        ):
+            self._wait_for_session_file_update(
+                discovered_session_id,
+                cwd=cwd,
+                since=started_at,
+                previous_mtime=initial_session_mtime,
+            )
 
         return RunResult(
             exit_code=return_code,
@@ -142,8 +163,44 @@ class CodexRunner:
         self, cwd: Path, *, since: datetime | None = None,
     ) -> str | None:
         """Find the newest Codex session ID for *cwd*, optionally filtered by time."""
-        sessions = self.list_sessions(cwd=cwd, since=since)
+        sessions = self.list_sessions(cwd=cwd, since=since, include_preview=False)
         return sessions[0].session_id if sessions else None
+
+    def _get_session_mtime(
+        self,
+        session_id: str,
+        *,
+        cwd: Path,
+        since: datetime | None = None,
+    ) -> float | None:
+        """Return the session file mtime for one discovered Codex session."""
+        session = self._find_session(session_id, cwd=cwd, since=since)
+        if session is None or session.path is None:
+            return None
+        try:
+            return session.path.stat().st_mtime
+        except OSError:
+            return None
+
+    def _wait_for_session_file_update(
+        self,
+        session_id: str,
+        *,
+        cwd: Path,
+        since: datetime | None = None,
+        previous_mtime: float,
+        poll_interval: float = 0.2,
+        max_wait: float = 5.0,
+    ) -> None:
+        """Wait until the session file mtime advances after Codex exits."""
+        deadline = time.monotonic() + max_wait
+        while time.monotonic() < deadline:
+            current_mtime = self._get_session_mtime(session_id, cwd=cwd, since=since)
+            if current_mtime is None:
+                return
+            if current_mtime > previous_mtime:
+                return
+            time.sleep(poll_interval)
 
     def _wait_for_session_id(
         self,
@@ -163,11 +220,27 @@ class CodexRunner:
             time.sleep(poll_interval)
         return None
 
+    def _find_session(
+        self,
+        session_id: str,
+        *,
+        cwd: Path,
+        since: datetime | None = None,
+    ) -> CodexSessionInfo | None:
+        """Find one Codex session entry by ID."""
+        for session in self.list_sessions(cwd=cwd, since=since, include_preview=False):
+            if session.session_id == session_id:
+                return session
+        return None
+
     def list_sessions(
         self, *, cwd: Path | None = None, since: datetime | None = None,
+        include_preview: bool = True,
     ) -> list[CodexSessionInfo]:
         """List discovered Codex sessions sorted by most recently modified first."""
-        sessions_root = Path.home() / ".codex" / "sessions"
+        configured = os.environ.get("CODEX_HOME")
+        home = Path(configured).expanduser() if configured else Path.home() / ".codex"
+        sessions_root = home / "sessions"
         if not sessions_root.exists():
             return []
 
@@ -195,7 +268,7 @@ class CodexRunner:
                     created_at=created_at,
                     modified_at=modified_at,
                     path=path,
-                    preview=self._read_session_preview(path),
+                    preview=self.read_session_preview(path) if include_preview else "",
                 )
             )
 
@@ -206,11 +279,16 @@ class CodexRunner:
     def _read_session_meta(path: Path) -> tuple[str, str, datetime] | None:
         """Read session ID, cwd, and timestamp from the first JSONL line."""
         try:
-            first_line = path.read_text(encoding="utf-8").splitlines()[0]
-            payload = json.loads(first_line)
-            if payload.get("type") != "session_meta":
+            with path.open("rb") as file:
+                payload = json.loads(file.readline())
+            if not isinstance(payload, dict) or payload.get("type") != "session_meta":
                 return None
-            meta = payload.get("payload", {})
+            meta = payload.get("payload")
+            if not isinstance(meta, dict):
+                return None
+            # The Codex TUI can use the same server origin as the editor.
+            if meta.get("source") not in (None, "cli", "vscode"):
+                return None
             session_id = meta.get("id")
             cwd = meta.get("cwd")
             timestamp = meta.get("timestamp")
@@ -220,28 +298,15 @@ class CodexRunner:
                 and isinstance(timestamp, str)
             ):
                 return None
-            return session_id, cwd, datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
-        except (IndexError, OSError, ValueError, json.JSONDecodeError):
+            created_at = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+            return session_id, cwd, created_at.astimezone(timezone.utc)
+        except (OSError, ValueError):
             return None
 
     @staticmethod
-    def _read_session_preview(path: Path) -> str:
-        """Read a short human-readable preview from the end of a session log."""
-        try:
-            lines = path.read_text(encoding="utf-8").splitlines()
-        except OSError:
-            return ""
-
-        for line in reversed(lines):
-            try:
-                payload = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-
-            preview = CodexRunner._extract_preview_text(payload)
-            if preview:
-                return preview
-        return ""
+    def read_session_preview(path: Path) -> str:
+        """Use a recent message when the session has no descriptive title."""
+        return read_preview(path, CodexRunner._extract_preview_text)
 
     @staticmethod
     def _extract_preview_text(payload: dict[str, object]) -> str:
@@ -255,30 +320,11 @@ class CodexRunner:
             if data.get("type") == "task_complete":
                 message = data.get("last_agent_message")
                 if isinstance(message, str):
-                    return CodexRunner._normalize_preview(message)
+                    return message
             message = data.get("message")
             if isinstance(message, str):
-                return CodexRunner._normalize_preview(message)
+                return message
 
         if event_type == "response_item" and data.get("type") == "message":
-            content = data.get("content", [])
-            if isinstance(content, list):
-                parts: list[str] = []
-                for item in content:
-                    if not isinstance(item, dict):
-                        continue
-                    text = item.get("text")
-                    if isinstance(text, str):
-                        parts.append(text)
-                if parts:
-                    return CodexRunner._normalize_preview(" ".join(parts))
-
+            return content_text(data.get("content"))
         return ""
-
-    @staticmethod
-    def _normalize_preview(text: str, limit: int = 60) -> str:
-        """Collapse whitespace and trim preview text for list display."""
-        collapsed = " ".join(text.split())
-        if len(collapsed) <= limit:
-            return collapsed
-        return collapsed[-limit:]

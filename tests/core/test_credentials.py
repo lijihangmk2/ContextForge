@@ -87,6 +87,67 @@ class TestCredentialsManager:
         assert live["tokens"]["account_id"] == "acct-a"
         assert manager.detect_current("codex") == "acct-a"
 
+    def test_switch_refreshes_selected_codex_snapshot_before_overwrite(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        home = tmp_path / "home"
+        monkeypatch.setenv("HOME", str(home))
+        manager = CredentialsManager(root=tmp_path / "store")
+
+        auth_path = home / ".codex" / "auth.json"
+        _write_json(
+            auth_path,
+            {
+                "auth_mode": "login",
+                "tokens": {
+                    "account_id": "acct-a",
+                    "refresh_token": "rt-old-a",
+                },
+            },
+        )
+        manager.capture("codex", "acct-a")
+
+        _write_json(
+            auth_path,
+            {
+                "auth_mode": "login",
+                "tokens": {
+                    "account_id": "acct-b",
+                    "refresh_token": "rt-b",
+                },
+            },
+        )
+        manager.capture("codex", "acct-b")
+
+        manager.switch("codex", "acct-a")
+
+        _write_json(
+            auth_path,
+            {
+                "auth_mode": "login",
+                "tokens": {
+                    "account_id": "acct-a",
+                    "refresh_token": "rt-new-a",
+                },
+            },
+        )
+
+        manager.switch("codex", "acct-b")
+
+        snapshot = json.loads(
+            (
+                tmp_path
+                / "store"
+                / "codex"
+                / "acct-a"
+                / ".codex"
+                / "auth.json"
+            ).read_text(encoding="utf-8")
+        )
+        assert snapshot["tokens"]["refresh_token"] == "rt-new-a"
+
     def test_remove_blocks_current_credential(
         self,
         tmp_path: Path,

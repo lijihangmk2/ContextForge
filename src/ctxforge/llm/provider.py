@@ -85,7 +85,7 @@ def _is_o_series(model: str) -> bool:
 
 def _call_openai(model: str, system_prompt: str, user_prompt: str) -> str:
     try:
-        from openai import OpenAI  # type: ignore[import-not-found]
+        from openai import OpenAI
     except ImportError:
         raise SDKNotInstalledError(
             "openai is not installed. Install it with: pip install ctxforge[openai]"
@@ -105,7 +105,7 @@ def _call_openai(model: str, system_prompt: str, user_prompt: str) -> str:
 
 def _call_anthropic(model: str, system_prompt: str, user_prompt: str) -> str:
     try:
-        from anthropic import Anthropic  # type: ignore[import-not-found]
+        from anthropic import Anthropic
     except ImportError:
         raise SDKNotInstalledError(
             "anthropic is not installed. Install it with: pip install ctxforge[anthropic]"
@@ -125,13 +125,13 @@ def _call_anthropic(model: str, system_prompt: str, user_prompt: str) -> str:
 
 def _call_google(model: str, system_prompt: str, user_prompt: str) -> str:
     try:
-        import google.generativeai as genai
+        from google.generativeai import GenerativeModel
     except ImportError:
         raise SDKNotInstalledError(
             "google-generativeai is not installed. Install it with: pip install ctxforge[google]"
         )
 
-    gen_model = genai.GenerativeModel(model, system_instruction=system_prompt)  # type: ignore[attr-defined]
+    gen_model = GenerativeModel(model, system_instruction=system_prompt)
     response = gen_model.generate_content(user_prompt)
     return response.text or ""
 

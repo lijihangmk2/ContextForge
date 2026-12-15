@@ -10,6 +10,7 @@ from rich.table import Table
 
 from ctxforge.core.credentials import CredentialsManager
 from ctxforge.exceptions import CredentialError
+from ctxforge.interaction import confirm, prompt
 
 console = Console()
 
@@ -24,34 +25,6 @@ def _manager() -> CredentialsManager:
     manager = CredentialsManager()
     manager.ensure_store()
     return manager
-
-
-def _prompt(text: str, default: str = "") -> str:
-    """Prompt for text input."""
-    if sys.stdin.isatty():
-        import questionary
-
-        result = questionary.text(text, default=default).ask()
-        if result is None:
-            raise typer.Exit(0)
-        return result.strip() or default
-
-    if default:
-        console.print(f"{text} \\[{default}]: ", end="")
-    else:
-        console.print(f"{text}: ", end="")
-    value = sys.stdin.readline().strip()
-    return value if value else default
-
-
-def _confirm(text: str, default: bool = False) -> bool:
-    """Prompt for yes/no."""
-    hint = "Y/n" if default else "y/N"
-    console.print(f"{text} \\[{hint}]: ", end="")
-    value = sys.stdin.readline().strip().lower()
-    if not value:
-        return default
-    return value in {"y", "yes"}
 
 
 def _select_cli(
@@ -143,7 +116,7 @@ def _resolve_capture_name(
 
     existing_names = {item.name for item in manager.list_credentials(cli_name)}
     while True:
-        candidate = _prompt(f"{cli_name} credential name", default=suggested)
+        candidate = prompt(f"{cli_name} credential name", default=suggested, exit_on_cancel=True)
         if overwrite or candidate not in existing_names:
             return candidate
         console.print(
@@ -248,7 +221,7 @@ def remove_command(
     try:
         resolved_cli = _select_cli(manager, cli_name)
         resolved_name = _select_name(manager, resolved_cli, name, action="remove")
-        if not yes and not _confirm(
+        if not yes and not confirm(
             f"Remove managed credential {resolved_cli}:{resolved_name}?",
             default=False,
         ):
@@ -272,7 +245,7 @@ def clean_command(
 
     if not yes:
         target = f"{cli_name} managed credentials" if cli_name else "all managed credentials"
-        if not _confirm(f"Clean {target} from {manager.root}?", default=False):
+        if not confirm(f"Clean {target} from {manager.root}?", default=False):
             raise typer.Exit(0)
 
     try:

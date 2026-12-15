@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
+
+if TYPE_CHECKING:
+    from ctxforge.runner.claude import ClaudeSessionInfo
+    from ctxforge.runner.codex import CodexSessionInfo
 
 
 @dataclass
@@ -26,6 +30,10 @@ class CliRunner(Protocol):
     """Protocol that all CLI runners must implement."""
 
     name: str
+
+    def list_sessions(self, *, cwd: Path) -> Sequence[ClaudeSessionInfo | CodexSessionInfo]:
+        """List sessions for a working directory, newest first."""
+        ...
 
     def run(
         self,

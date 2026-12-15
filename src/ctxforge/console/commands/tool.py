@@ -8,12 +8,13 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
+from ctxforge.console.common import get_project, resolve_profiles
 from ctxforge.core.profile import ProfileManager
 from ctxforge.core.project import Project
 from ctxforge.core.registry import RegistryError, RegistryPackage, fetch_from_github, is_github_url
 from ctxforge.core.registry import search as registry_search
 from ctxforge.core.toolchain import ToolStatus, check_tool
-from ctxforge.exceptions import CForgeError, ProfileNotFoundError, RunnerError
+from ctxforge.exceptions import CForgeError
 from ctxforge.runner.registry import get_runner
 from ctxforge.spec.schema import ToolDefinition
 from ctxforge.storage.profile_writer import write_profile
@@ -22,14 +23,6 @@ from ctxforge.storage.project_writer import write_project
 console = Console()
 
 tool_app = typer.Typer(help="Manage MCP tools.", no_args_is_help=True)
-
-
-def _load_project() -> Project:
-    try:
-        return Project.load()
-    except CForgeError as e:
-        console.print(f"[red]Error:[/red] {e}")
-        raise typer.Exit(1)
 
 
 def _resolve_tool_name(project: Project, name: str) -> str:
@@ -45,7 +38,8 @@ def _resolve_tool_name(project: Project, name: str) -> str:
         return matches[0]
     if len(matches) > 1:
         if not sys.stdin.isatty():
-            return matches[0]
+            console.print(f"[red]Error:[/red] Multiple tools match '{name}': {', '.join(matches)}")
+            raise typer.Exit(1)
         import questionary
 
         result: str | None = questionary.select(
@@ -56,30 +50,6 @@ def _resolve_tool_name(project: Project, name: str) -> str:
         return result
     console.print(f"[red]Error:[/red] Tool '{name}' not registered.")
     raise typer.Exit(1)
-
-
-def _resolve_profile_name(
-    pm: ProfileManager, profile: str | None,
-) -> str:
-    """Resolve profile name, interactively if needed."""
-    try:
-        return pm.resolve(profile)
-    except ProfileNotFoundError:
-        names = pm.list_names()
-        if not names:
-            console.print("[red]Error:[/red] No profiles found.")
-            raise typer.Exit(1)
-        if len(names) == 1:
-            return names[0]
-        if sys.stdin.isatty():
-            import questionary
-
-            result: str | None = questionary.select("Select profile:", choices=names).ask()
-            if result is None:
-                raise typer.Exit(0)
-            return result
-        console.print("[red]Error:[/red] Multiple profiles — specify one.")
-        raise typer.Exit(1)
 
 
 @tool_app.command("search")
@@ -116,7 +86,7 @@ def search_command(
 @tool_app.command("list")
 def list_command() -> None:
     """List all registered tools and their availability status."""
-    project = _load_project()
+    project = get_project()
 
     if not project.config.tools:
         console.print("No tools registered. Use [bold]ctxforge tool add[/bold] to add one.")
@@ -216,7 +186,7 @@ def _run_setup(project: Project, tool_name: str, tool_def: ToolDefinition) -> No
             "Be concise and action-oriented.",
             initial_prompt=prompt,
         )
-    except (CForgeError, RunnerError) as e:
+    except CForgeError as e:
         console.print(f"\n[red]Error:[/red] {e}")
         raise typer.Exit(1)
 
@@ -281,7 +251,7 @@ def add_command(
     Accepts a tool name (searches MCP registry), a GitHub URL (fetches
     server.json), or --command for manual configuration.
     """
-    project = _load_project()
+    project = get_project()
 
     # --- GitHub URL mode ---
     if not manual and not command and is_github_url(name):
@@ -348,7 +318,7 @@ def remove_command(
     name: str = typer.Argument(..., help="Tool name to remove."),
 ) -> None:
     """Remove a tool from the project registry."""
-    project = _load_project()
+    project = get_project()
     name = _resolve_tool_name(project, name)
     del project.config.tools[name]
     project_path = project.ctxforge_dir / "project.toml"
@@ -370,7 +340,7 @@ def check_command(
     name: str = typer.Argument(None, help="Tool name (all if omitted)."),
 ) -> None:
     """Check tool availability (command + env vars)."""
-    project = _load_project()
+    project = get_project()
 
     tools_to_check = {}
     if name:
@@ -440,7 +410,7 @@ def setup_command(
     name: str = typer.Argument(..., help="Tool name to set up."),
 ) -> None:
     """Launch AI CLI to install and configure a registered tool."""
-    project = _load_project()
+    project = get_project()
     name = _resolve_tool_name(project, name)
     tool_def = project.config.tools[name]
 
@@ -452,25 +422,38 @@ def setup_command(
     _run_setup(project, name, tool_def)
 
 
+def _set_tool_enabled(name: str, profile: str | None, *, enabled: bool) -> None:
+    project = get_project()
+    name = _resolve_tool_name(project, name)
+    pm = ProfileManager(project.profiles_dir)
+    (profile_name,) = resolve_profiles(pm, profile)
+    try:
+        config = pm.load_for_update(profile_name, project.config)
+    except CForgeError as exc:
+        console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(1) from exc
+
+    disabled = config.tools.disabled
+    state = "enabled" if enabled else "disabled"
+    currently_enabled = name not in disabled
+    if enabled == currently_enabled:
+        console.print(f"  Tool '{name}' is already {state} for profile '{profile_name}'.")
+        return
+    if enabled:
+        disabled.remove(name)
+    else:
+        disabled.append(name)
+    write_profile(pm.profile_path(profile_name), config)
+    console.print(f"  [green]{state.title()} tool '{name}' for profile '{profile_name}'[/green]")
+
+
 @tool_app.command("enable")
 def enable_command(
     name: str = typer.Argument(..., help="Tool name to re-enable."),
     profile: str | None = typer.Option(None, "--profile", "-p", help="Target profile."),
 ) -> None:
     """Re-enable a previously disabled tool for a profile."""
-    project = _load_project()
-    name = _resolve_tool_name(project, name)
-    pm = ProfileManager(project.profiles_dir)
-    profile_name = _resolve_profile_name(pm, profile)
-    config = pm.load(profile_name)
-
-    if name not in config.tools.disabled:
-        console.print(f"  Tool '{name}' is already active for profile '{profile_name}'.")
-        return
-
-    config.tools.disabled.remove(name)
-    write_profile(pm.profile_path(profile_name), config)
-    console.print(f"  [green]Enabled tool '{name}' for profile '{profile_name}'[/green]")
+    _set_tool_enabled(name, profile, enabled=True)
 
 
 @tool_app.command("disable")
@@ -479,16 +462,4 @@ def disable_command(
     profile: str | None = typer.Option(None, "--profile", "-p", help="Target profile."),
 ) -> None:
     """Disable a tool for a specific profile."""
-    project = _load_project()
-    name = _resolve_tool_name(project, name)
-    pm = ProfileManager(project.profiles_dir)
-    profile_name = _resolve_profile_name(pm, profile)
-    config = pm.load(profile_name)
-
-    if name in config.tools.disabled:
-        console.print(f"  Tool '{name}' is already disabled for profile '{profile_name}'.")
-        return
-
-    config.tools.disabled.append(name)
-    write_profile(pm.profile_path(profile_name), config)
-    console.print(f"  [green]Disabled tool '{name}' for profile '{profile_name}'[/green]")
+    _set_tool_enabled(name, profile, enabled=False)

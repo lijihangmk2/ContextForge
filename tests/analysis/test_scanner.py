@@ -49,3 +49,13 @@ class TestScanProject:
         report = scan_project(tmp_path)
 
         assert "node_modules" not in report.dir_tree
+
+    def test_excludes_are_relative_to_the_project(self, tmp_path: Path):
+        root = tmp_path / "build" / "example"
+        root.mkdir(parents=True)
+        (root / "a.py").touch()
+        (root / "b.py").touch()
+        (root / "node_modules").mkdir()
+        (root / "node_modules" / "a.js").touch()
+        (root / "node_modules" / "b.js").touch()
+        assert scan_project(root).languages == ["python"]

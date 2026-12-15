@@ -26,6 +26,8 @@ class MemoryBinding:
     palace_path: Path
     checkpoint_interval: int
     cross_profile_search: bool
+    autoload: bool = True
+    save_on_precompact: bool = True
 
 
 @dataclass(frozen=True)
@@ -55,20 +57,20 @@ def resolve_memory_binding(
 ) -> MemoryBinding | None:
     """Resolve the configured profile memory binding."""
     mempalace = project_config.mempalace
-    if not _is_memory_enabled(mempalace):
+    if not mempalace.enabled:
         return None
 
-    namespace = _default_namespace(profile_name)
-    wing = _default_wing(profile_name)
-    palace_path = _resolve_palace_path(project_root, mempalace)
+    slug = re.sub(r"[^a-zA-Z0-9]+", "-", profile_name.strip().lower()).strip("-") or "default"
 
     return MemoryBinding(
         provider="mempalace",
-        namespace=namespace,
-        wing=wing,
-        palace_path=palace_path,
+        namespace=f"profile/{slug}",
+        wing=f"profile-{slug}",
+        palace_path=resolve_palace_path(project_root, mempalace),
         checkpoint_interval=max(1, mempalace.checkpoint_interval),
         cross_profile_search=False,
+        autoload=mempalace.autoload,
+        save_on_precompact=mempalace.save_on_precompact,
     )
 
 
@@ -79,7 +81,7 @@ def load_memory_preload(
     results: int = DEFAULT_RESULTS,
 ) -> MemoryPreloadResult:
     """Load memory context from MemPalace for a new session."""
-    if binding is None:
+    if binding is None or not binding.autoload:
         return MemoryPreloadResult(status="disabled")
 
     if binding.provider != "mempalace":
@@ -192,25 +194,11 @@ def build_mempalace_mcp_server(binding: MemoryBinding | None) -> dict[str, dict[
     }
 
 
-def _is_memory_enabled(mempalace: MempalaceSection) -> bool:
-    return mempalace.enabled
-
-
-def _resolve_palace_path(project_root: Path, mempalace: MempalaceSection) -> Path:
+def resolve_palace_path(project_root: Path, mempalace: MempalaceSection) -> Path:
     configured = mempalace.palace_path.strip()
     if configured:
         return Path(configured).expanduser()
     return project_root / ".ctxforge" / "memory" / "mempalace"
-
-
-def _default_namespace(profile_name: str) -> str:
-    slug = re.sub(r"[^a-zA-Z0-9]+", "-", profile_name.strip().lower()).strip("-")
-    return f"profile/{slug or 'default'}"
-
-
-def _default_wing(profile_name: str) -> str:
-    slug = re.sub(r"[^a-zA-Z0-9]+", "-", profile_name.strip().lower()).strip("-")
-    return f"profile-{slug or 'default'}"
 
 
 def _build_search_query(namespace: str) -> str:

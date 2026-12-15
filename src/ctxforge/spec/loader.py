@@ -4,14 +4,14 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
-from typing import Any, TypeVar, cast
+from typing import Any, TypeVar
 
 if sys.version_info >= (3, 11):
     import tomllib
 else:  # pragma: no cover - Python 3.10 fallback
-    import tomli as tomllib  # type: ignore[import-not-found]
+    import tomli as tomllib
 
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from ctxforge.exceptions import (
     InvalidProfileError,
@@ -65,13 +65,14 @@ def load_profile(path: Path) -> ProfileConfig:
 def _load_toml(path: Path, error_cls: type[Exception]) -> dict[str, Any]:
     """Read and parse a TOML file."""
     try:
-        with open(path, "rb") as f:
-            return cast(dict[str, Any], tomllib.load(f))
-    except Exception as e:
+        with path.open("rb") as f:
+            data: dict[str, Any] = tomllib.load(f)
+            return data
+    except (OSError, ValueError) as e:
         raise error_cls(f"Failed to parse {path}: {e}") from e
 
 
-_T = TypeVar("_T")
+_T = TypeVar("_T", bound=BaseModel)
 
 
 def _validate(
@@ -82,6 +83,6 @@ def _validate(
 ) -> _T:
     """Validate a dict against a Pydantic model."""
     try:
-        return model.model_validate(data)  # type: ignore[attr-defined,no-any-return]
+        return model.model_validate(data)
     except ValidationError as e:
         raise error_cls(f"Invalid {label}: {e}") from e
