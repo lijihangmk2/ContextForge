@@ -2,6 +2,21 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.4.12] - 2026-12-15
+
+### Fixed
+
+- Refresh Codex history through the local app server and resume the selected thread by its exact ID. Older Codex installations can still use local session logs.
+- Keep the previous session when a resume fails. Cancelling a selection or opening an empty list no longer starts a new conversation.
+- Preserve existing project settings during reinitialization and refresh matching credential snapshots before switching accounts.
+
+### Changed
+
+- Browse Codex history with `L` for the current profile or `LA` across projects. When a profile has no history, `L` lists sessions in the current working directory. Use `N` and `P` to page through results.
+- Show thread titles or recent messages to help distinguish sessions that start with the same profile prompt.
+- Flag the long-unmaintained Claude Code integration during initialization and CLI selection.
+- Simplify the documentation and share profile setup, session storage and command generation across CLI workflows. Remove the unused Jinja2 dependency.
+
 ## [1.4.11] - 2026-05-07
 
 ### Fixed

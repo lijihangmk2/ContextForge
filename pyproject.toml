@@ -1,6 +1,6 @@
 [project]
 name = "ctxforge"
-version = "1.4.11"
+version = "1.4.12"
 description = "Manage project context and profiles for Claude Code and Codex."
 requires-python = ">=3.10"
 license = "MIT"
@@ -48,7 +48,7 @@ packages = ["src/ctxforge"]
 # --- Poetry dev config (optional, only for contributors using poetry) ---
 [tool.poetry]
 name = "ctxforge"
-version = "1.4.11"
+version = "1.4.12"
 description = "dev-only"
 authors = ["lijihangmk2"]
 packages = [{include = "ctxforge", from = "src"}]
